@@ -1,0 +1,102 @@
+name: Build and Release APK
+
+# Upload club-hq-apk.zip to the repo root and commit.
+# This unzips it, commits the files, builds the APK and publishes it to Releases.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unzip project (if a zip was uploaded)
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then
+            # pick the most recently committed zip
+            ZIP=$(for f in "${zips[@]}"; do echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -n1 | cut -d' ' -f2-)
+            echo "Using $ZIP"
+            TMP="$RUNNER_TEMP/app"
+            mkdir -p "$TMP"
+            unzip -q -o "$ZIP" -d "$TMP"
+            # find the shallowest package.json, so a wrapper folder in the zip is fine
+            PKG=$(find "$TMP" -maxdepth 4 -name package.json -not -path '*/node_modules/*' -printf '%d %p\n' | sort -n | head -n1 | cut -d' ' -f2-)
+            if [ -z "$PKG" ]; then echo "::error::package.json not found inside $ZIP"; exit 1; fi
+            SRC=$(dirname "$PKG")
+            rm -rf "$SRC/.git" "$SRC/.github" "$SRC/node_modules"
+            rm -f -- *.zip
+            cp -a "$SRC"/. .
+          else
+            echo "No zip found, building the files already in the repo"
+          fi
+          if [ ! -f package.json ]; then echo "::error::No zip and no package.json in the repo root"; exit 1; fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Commit and push extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Unzip Club HQ"
+            git push
+          fi
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Create Android project
+        run: |
+          rm -rf android
+          npx cap add android
+
+      - name: Use the fixed signing key
+        run: |
+          mkdir -p ~/.android
+          cp resources/debug.keystore ~/.android/debug.keystore
+
+      - name: Sync web assets into the app
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ github.run_number }}.${{ github.run_attempt }}
+        run: |
+          APK="Club-HQ-$TAG.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK"
+          gh release create "$TAG" "$APK" \
+            --target "$(git rev-parse HEAD)" \
+            --title "Club HQ $TAG" \
+            --notes "Automated build from run #${{ github.run_number }}" \
+            --latest
